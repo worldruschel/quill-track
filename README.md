@@ -131,3 +131,8 @@ $env:QUILL_DATA_DIR = "C:\temp\quill-test"; npm start
 ## Лицензия
 
 [MIT](LICENSE) © 2026 Evgenii Svalov
+
+## Поддержка и обратная связь
+
+- ❤️ Поддержать автора: [Boosty](https://boosty.to/worldruschel/donate)
+- ✉️ Предложения, идеи и замечания: [worldruschel@gmail.com](mailto:worldruschel@gmail.com)
