@@ -488,6 +488,12 @@ kbd { font: 11px var(--font); padding: 1px 5px; border-radius: 4px; border: 1px 
 
 /* ---------- Away dialog ---------- */
 .idle-modal { width: 460px; }
+.idle-modal:focus { outline: 0; }
+.idle-dur-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 12px; padding: 8px 12px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border); font-size: 13px; color: var(--text-2);
+}
 .idle-opts { display: flex; flex-direction: column; gap: 8px; }
 .idle-opt {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; width: 100%;

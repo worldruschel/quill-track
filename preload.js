@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('flow', {
   onIdleStart: on('idle:start'),
   onIdleEnd: on('idle:end'),
   onIdleCancel: on('idle:cancel'),
+  logIdle: (line) => ipcRenderer.send('idle:log', line),
   // start with Windows (null outside the packaged app)
   getAutostart: () => ipcRenderer.invoke('autostart:get'),
   setAutostart: (on) => ipcRenderer.invoke('autostart:set', on),

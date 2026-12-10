@@ -232,6 +232,7 @@
     'Добавлено {time} · {day}': 'Added {time} · {day}',
     'Вас не было {time}': 'You were away for {time}',
     'С {from} до {to} не было движения мыши и нажатий клавиш. Куда записать это время?': 'From {from} to {to} there was no mouse movement or key presses. Where should this time go?',
+    'Сколько засчитать': 'How much to count',
     'Засчитать текущей задаче': 'Count towards the current task',
     'Засчитать другой задаче': 'Count towards another task',
     'Нет других открытых задач': 'No other open tasks',

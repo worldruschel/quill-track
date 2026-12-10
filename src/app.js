@@ -156,6 +156,7 @@ if (!window.flow) {
     onIdleStart: () => {},
     onIdleEnd: () => {},
     onIdleCancel: () => {},
+    logIdle: () => {},
     pickSyncDir: async () => '',
     readInbox: async () => [],
     finishInbox: async () => {},
@@ -473,7 +474,7 @@ function addSpan(task, from, to, sign = 1) {
  * main reports mouse/keyboard inactivity (powerMonitor), and a long gap between
  * ticks here means the PC was asleep.
  */
-let idle = null; // { taskId, from, to? }
+let idle = null; // { taskId, from, to?, openedAt?, customEdited? }
 
 function flushTracking() {
   if (!state.current) return;
@@ -485,11 +486,10 @@ function flushTracking() {
   if (idle) return; // nothing is counted while the user is away
   const delta = now - since;
   if (delta <= 0) return;
-  // ticks come every second, so a long gap means the PC slept
+  // ticks come every second, so a gap > 1 min means the PC slept or froze
   if (delta > 60000) {
-    const thr = state.settings.idleMin * 60000;
-    if (thr && delta >= thr) return awayDetected(since, now);
-    if (!thr && delta > 5 * 60000) return; // detection off: sleep isn't work, drop it as before
+    if (state.settings.idleMin) return awayDetected(since, now);
+    return; // detection off: sleep isn't work, never count it
   }
   addSpan(t, since, now);
 }
@@ -498,30 +498,36 @@ function idleStarted(from) {
   if (idle || !state.current) return;
   flushTracking();
   const t = state.tasks[state.current.taskId];
+  if (!t) return;
   // the threshold minutes were already counted – take them back until the user decides
-  const from2 = Math.max(from, Date.now() - 24 * 3600000);
-  addSpan(t, from2, Date.now(), -1);
+  const now = Date.now();
+  const from2 = Math.max(from, now - 24 * 3600000);
+  addSpan(t, from2, now, -1);
   idle = { taskId: t.id, from: from2 };
+  window.flow.logIdle(`started task=${t.id} subtracted=${Math.round((now - from2) / 1000)}s`);
   save();
 }
 function idleEnded(to) {
   if (!idle || idle.to) return;
-  idle.to = Math.min(to, Date.now());
+  idle.to = Math.max(idle.from + 1000, Math.min(to, Date.now()));
   if (state.current) state.current.since = Date.now();
   openIdleModal();
 }
 function idleCancelled() {
-  // the timer was stopped or detection switched off while away: give the time back
+  // the timer was stopped, detection switched off, or brief lock (<1 min): give the time back
   if (!idle || idle.to) return;
   const t = state.tasks[idle.taskId];
-  if (t) addSpan(t, idle.from, Date.now());
+  const now = Date.now();
+  if (t) addSpan(t, idle.from, now);
+  window.flow.logIdle(`cancelled restored=${Math.round((now - idle.from) / 1000)}s`);
   idle = null;
   save();
   renderAll();
 }
 function awayDetected(from, to) {
-  if (idle) return;
+  if (idle || !state.current) return;
   idle = { taskId: state.current.taskId, from, to };
+  window.flow.logIdle(`sleep-gap from=${new Date(from).toISOString()} to=${new Date(to).toISOString()} dur=${Math.round((to - from) / 1000)}s`);
   openIdleModal();
 }
 
@@ -533,6 +539,7 @@ function tick() {
     if (tickCount % 10 === 0) save();
     liveUpdate();
   }
+  if (idle?.to) refreshIdleModal();
   sendStatus();
 }
 
@@ -1664,13 +1671,38 @@ function openTimeModal(task) {
 
 /* ---------- Away-time dialog ---------- */
 
+function fmtAway(ms) {
+  const mins = Math.max(1, Math.round(ms / 60000));
+  return mins >= 60 ? `${Math.floor(mins / 60)} ${tr('ч')}${mins % 60 ? ` ${mins % 60} ${tr('мин')}` : ''}` : `${mins} ${tr('мин')}`;
+}
+
+function refreshIdleModal() {
+  if (!idle?.to) return;
+  const titleEl = $('#idle-title');
+  const subEl = $('#idle-sub');
+  if (!titleEl || !subEl) return;
+  idle.to = Date.now();
+  const ms = Math.max(60000, idle.to - idle.from);
+  titleEl.textContent = tr('Вас не было {time}', { time: fmtAway(ms) });
+  subEl.textContent = tr('С {from} до {to} не было движения мыши и нажатий клавиш. Куда записать это время?', {
+    from: fmtTimeOfDay(idle.from),
+    to: fmtTimeOfDay(idle.to),
+  });
+  if (!idle.customEdited) {
+    const durEl = $('#idle-dur');
+    if (durEl && !durEl.contains(document.activeElement)) setDur(durEl, ms);
+  }
+}
+
 function openIdleModal() {
   if (!idle?.to) return;
   closePopover();
   const modal = $('#modal');
-  const mins = Math.max(1, Math.round((idle.to - idle.from) / 60000));
-  const away = mins >= 60 ? `${Math.floor(mins / 60)} ${tr('ч')}${mins % 60 ? ` ${mins % 60} ${tr('мин')}` : ''}` : `${mins} ${tr('мин')}`;
+  const ms = Math.max(60000, idle.to - idle.from);
+  const away = fmtAway(ms);
   const cur = state.tasks[idle.taskId];
+  idle.openedAt = Date.now();
+  idle.customEdited = false;
   const others = Object.values(state.tasks)
     .filter((t) => !t.done && t.id !== idle.taskId)
     .sort((a, b) => {
@@ -1685,9 +1717,13 @@ function openIdleModal() {
   };
   modal.hidden = false;
   modal.innerHTML = `
-    <div class="modal idle-modal">
-      <h3>${tr('Вас не было {time}', { time: away })}</h3>
-      <div class="m-sub">${tr('С {from} до {to} не было движения мыши и нажатий клавиш. Куда записать это время?', { from: fmtTimeOfDay(idle.from), to: fmtTimeOfDay(idle.to) })}</div>
+    <div class="modal idle-modal" tabindex="-1">
+      <h3 id="idle-title">${tr('Вас не было {time}', { time: away })}</h3>
+      <div class="m-sub" id="idle-sub">${tr('С {from} до {to} не было движения мыши и нажатий клавиш. Куда записать это время?', { from: fmtTimeOfDay(idle.from), to: fmtTimeOfDay(idle.to) })}</div>
+      <div class="idle-dur-row">
+        <span>${tr('Сколько засчитать')}</span>
+        ${durField(ms, 'id="idle-dur"')}
+      </div>
       <div class="idle-opts">
         ${
           cur
@@ -1709,24 +1745,49 @@ function openIdleModal() {
         <button class="idle-opt" data-idle="drop"><span class="t">${tr('Не учитывать')}</span><span class="d">${tr('Это был перерыв')}</span></button>
       </div>
     </div>`;
+  const durEl = $('#idle-dur');
+  durEl.addEventListener('input', () => {
+    if (idle) idle.customEdited = true;
+  });
   const resolve = (how) => {
+    if (!idle || Date.now() - idle.openedAt < 700) return;
     const target = how === 'current' ? cur : how === 'other' ? state.tasks[$('#idle-task').value] : null;
     if (how === 'other' && !target) return;
-    if (target) addSpan(target, idle.from, idle.to);
+    const endTs = Date.now();
+    const fullMs = Math.max(0, endTs - idle.from);
+    const chosenMs = idle.customEdited ? readDur(durEl) : fullMs;
+    let credited = 0;
+    if (target && chosenMs > 0) {
+      if (idle.customEdited) addSpan(target, idle.from, idle.from + chosenMs);
+      else addSpan(target, idle.from, endTs);
+      credited = chosenMs;
+    }
+    window.flow.logIdle(
+      `resolve how=${how} away=${Math.round(fullMs / 1000)}s credited=${Math.round(credited / 1000)}s edited=${!!idle.customEdited} task=${target ? target.id : '-'}`
+    );
     idle = null;
+    if (state.current) state.current.since = endTs;
     modal.hidden = true;
     modal.innerHTML = '';
+    modal.onkeydown = null;
     save();
     renderAll();
-    if (target) toast(tr('{time} записано на «{title}»', { time: away, title: target.title || tr('Без названия') }));
+    if (target && credited > 0) toast(tr('{time} записано на «{title}»', { time: fmtAway(credited), title: target.title || tr('Без названия') }));
   };
   // no closing by backdrop or Esc: the time has to go somewhere
+  // guard against accidental Space/Enter from waking the screen or typing when the window pops up
   modal.onclick = (e) => {
     const b = e.target.closest('[data-idle]');
     if (b) resolve(b.dataset.idle);
   };
-  modal.onkeydown = null;
-  modal.querySelector('.idle-opt')?.focus();
+  modal.onkeydown = (e) => {
+    if (idle && Date.now() - idle.openedAt < 700 && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  // focus the dialog container instead of "Count towards current task" so Enter/Space can't auto-accept
+  modal.querySelector('.idle-modal')?.focus();
 }
 
 let toastTimer = null;
@@ -2241,9 +2302,8 @@ window.flow.onBeforeQuit(async () => {
   if (!booted) return window.flow.quitReady();
   flushTracking();
   if (idle) {
-    // nobody answered the away dialog; keep the time rather than lose it
-    const t = state.tasks[idle.taskId];
-    if (t) addSpan(t, idle.from, idle.to || Date.now());
+    // nobody answered the away dialog before quitting; never silently credit unconfirmed away time
+    window.flow.logIdle(`quit-unanswered dropped=${Math.round(((idle.to || Date.now()) - idle.from) / 1000)}s`);
     idle = null;
   }
   await saveNow();

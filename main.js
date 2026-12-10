@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Notification, Tray, Menu, powerMonitor, shell, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Notification, Tray, Menu, powerMonitor, screen, shell, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
@@ -147,37 +147,152 @@ function updateTray(force) {
 }
 
 ipcMain.on('status', (_e, s) => {
+  const wasTracking = status.tracking;
   Object.assign(status, s);
   if (s.language) i18n.setLang(s.language);
   updateTray();
+  if (!wasTracking && status.tracking) resetActivity(Date.now());
   // timer stopped or detection switched off while away; a click means the user is back
-  if (!status.tracking || !status.idleMin) endIdle(powerMonitor.getSystemIdleTime() < 5);
+  if (!status.tracking || !status.idleMin) endIdle(powerMonitor.getSystemIdleTime() < 5, !status.tracking ? 'stopped' : 'disabled');
 });
 
 /* ---------- Idle detection ---------- */
 
 // While the timer runs, watch for the user being away longer than the threshold.
-// The renderer is told when the absence started and when the user came back.
+// Uses cursor distance + multi-event confirmation so 1px mouse drift or single stray
+// events cannot silently reset the idle clock, and listens to OS lock/sleep events.
+const IDLE_CURSOR_PX = 20;
 let idleFrom = null;
+let idleReason = '';
+let screenLocked = false;
+let suspended = false;
+let lastActiveAt = Date.now();
+let lastCursor = null;
+let firstBlipAt = 0;
 const idleThresholdSec = () => Number(process.env.QUILL_IDLE_SECONDS) || status.idleMin * 60;
+
+function logIdle(line) {
+  const file = path.join(dataDir, 'idle.log');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    if (fs.existsSync(file) && fs.statSync(file).size > 64 * 1024) fs.rmSync(file);
+    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`);
+  } catch {}
+}
+ipcMain.on('idle:log', (_e, line) => logIdle(`ui: ${String(line || '').slice(0, 300)}`));
+
+function safeCursor() {
+  try {
+    return screen.getCursorScreenPoint();
+  } catch {
+    return null;
+  }
+}
+
+function resetActivity(ts) {
+  lastActiveAt = ts;
+  lastCursor = safeCursor();
+  firstBlipAt = 0;
+}
+
+function startIdle(from, reason) {
+  if (idleFrom !== null || !win) return;
+  idleFrom = Math.min(from, Date.now());
+  idleReason = reason;
+  firstBlipAt = 0;
+  logIdle(`start reason=${reason} from=${new Date(idleFrom).toISOString()} thr=${idleThresholdSec()}s`);
+  win.webContents.send('idle:start', idleFrom);
+}
 
 function checkIdle() {
   if (!win || !status.tracking || !status.idleMin) return;
-  const idle = powerMonitor.getSystemIdleTime();
-  if (idleFrom === null && idle >= idleThresholdSec()) {
-    idleFrom = Date.now() - idle * 1000;
-    win.webContents.send('idle:start', idleFrom);
-  } else if (idleFrom !== null && idle < 5) {
-    endIdle(true);
+  if (screenLocked || suspended) return;
+  const now = Date.now();
+  const sysIdle = powerMonitor.getSystemIdleTime();
+  const cur = safeCursor();
+  if (!lastCursor && cur) lastCursor = cur;
+  const moved = cur && lastCursor ? Math.hypot(cur.x - lastCursor.x, cur.y - lastCursor.y) >= IDLE_CURSOR_PX : false;
+  const inputAt = now - sysIdle * 1000;
+
+  let sustainedInput = false;
+  if (sysIdle < 3) {
+    if (!firstBlipAt || now - firstBlipAt > 6000) firstBlipAt = inputAt;
+    else if (inputAt - firstBlipAt >= 1500) sustainedInput = true;
+  } else if (firstBlipAt && now - firstBlipAt > 6000) {
+    firstBlipAt = 0;
+  }
+
+  const confirmedActivity = (moved && sysIdle < 4) || sustainedInput;
+  if (confirmedActivity) {
+    lastActiveAt = inputAt;
+    if (cur) lastCursor = cur;
+    if (sustainedInput) firstBlipAt = inputAt;
+    if (idleFrom !== null) endIdle(true, moved ? 'cursor' : 'input');
+    return;
+  }
+
+  const awaySec = (now - lastActiveAt) / 1000;
+  if (idleFrom === null && awaySec >= idleThresholdSec()) {
+    startIdle(lastActiveAt, 'idle');
   }
 }
-function endIdle(back) {
+
+function endIdle(back, reason = '') {
   if (idleFrom === null) return;
+  const from = idleFrom;
+  const prevReason = idleReason;
   idleFrom = null;
-  if (!back) return win?.webContents.send('idle:cancel');
-  win.webContents.send('idle:end', Date.now() - powerMonitor.getSystemIdleTime() * 1000);
+  idleReason = '';
+  if (!back) {
+    logIdle(`cancel reason=${reason || prevReason} dur=${Math.round((Date.now() - from) / 1000)}s`);
+    return win?.webContents.send('idle:cancel');
+  }
+  const to = Date.now() - Math.min(powerMonitor.getSystemIdleTime(), 5) * 1000;
+  resetActivity(Date.now());
+  logIdle(`end reason=${reason || prevReason} from=${new Date(from).toISOString()} to=${new Date(to).toISOString()} dur=${Math.round((to - from) / 1000)}s`);
+  win.webContents.send('idle:end', to);
   showWindow();
   win.flashFrame(true);
+}
+
+function setupPowerMonitor() {
+  powerMonitor.on('lock-screen', () => {
+    screenLocked = true;
+    firstBlipAt = 0;
+    logIdle('os:lock-screen');
+    if (win && status.tracking && status.idleMin && idleFrom === null) {
+      const from = Math.min(lastActiveAt, Date.now() - powerMonitor.getSystemIdleTime() * 1000);
+      startIdle(from, 'lock');
+    }
+  });
+  powerMonitor.on('unlock-screen', () => {
+    screenLocked = false;
+    logIdle('os:unlock-screen');
+    if (idleFrom === null) {
+      resetActivity(Date.now());
+      return;
+    }
+    const dur = Date.now() - idleFrom;
+    // Quick accidental Win+L (< 1 min) is ignored; longer lock asks where the time goes
+    if (idleReason === 'lock' && dur < 60000) endIdle(false, 'short-lock');
+    else endIdle(true, 'unlock');
+  });
+  powerMonitor.on('suspend', () => {
+    suspended = true;
+    firstBlipAt = 0;
+    logIdle('os:suspend');
+    if (win && status.tracking && status.idleMin && idleFrom === null) {
+      const from = Math.min(lastActiveAt, Date.now() - powerMonitor.getSystemIdleTime() * 1000);
+      startIdle(from, 'suspend');
+    }
+  });
+  powerMonitor.on('resume', () => {
+    suspended = false;
+    firstBlipAt = 0;
+    logIdle('os:resume');
+    // Don't end idle immediately on resume: Windows Modern Standby can wake without the user present.
+    // checkIdle() / unlock-screen will end idle as soon as confirmed user activity happens.
+  });
 }
 
 /* ---------- Updates ---------- */
@@ -430,7 +545,8 @@ app.whenReady().then(() => {
   app.setAppUserModelId('app.quilltrack');
   createWindow();
   createTray();
-  setInterval(checkIdle, 5000);
+  setupPowerMonitor();
+  setInterval(checkIdle, 2000);
   // first check shortly after start, then every 6 hours
   const autoCheck = () => status.autoUpdate && checkForUpdates();
   setTimeout(autoCheck, 15000);
