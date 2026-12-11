@@ -22,7 +22,30 @@ jobs:
 
       - run: npm ci
 
-      - name: Build and publish Windows release
-        run: npx electron-builder --win --publish always
+      - name: Build Windows installer and portable
+        run: npx electron-builder --win --publish never
+
+      - name: Verify release files
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Select-Object Name, Length
+          if (!(Test-Path dist/latest.yml)) { throw "dist/latest.yml was not generated" }
+
+      - name: Publish GitHub Release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = @(
+            (Get-Item dist/latest.yml).FullName,
+            (Get-Item dist/QuillTrack-Setup-*.exe).FullName,
+            (Get-Item dist/QuillTrack-Setup-*.exe.blockmap).FullName,
+            (Get-Item dist/QuillTrack-*-portable.exe).FullName
+          )
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "Quill Track $tag" --generate-notes
+          }
